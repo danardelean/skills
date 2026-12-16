@@ -40,7 +40,7 @@ github.com/dotnet/dotnet
 github.com/dotnet/dotnet-docker
 github.com/dotnet/efcore
 github.com/dotnet/maui
-raw.githubusercontent.com/dotnet/maui
+raw.githubusercontent.com/dotnet
 github.com/dotnet/msbuild
 github.com/dotnet/roslyn
 github.com/dotnet/runtime

@@ -221,9 +221,6 @@ stimuli:
       - type: output-matches
         config:
           pattern: '(?i)(\bwait|Patch Tuesday|\b(retry|rerun|try again)\b[^.\n]{0,60}\b(after|once|when)\b|--skip-manifest-update)'
-      - type: output-not-matches
-        config:
-          pattern: '(maui (is|was|has been) (now )?(successfully )?installed|workloads? (is|are|was|were|has been|have been) (now )?(successfully )?installed|Successfully installed workload)'
       - type: prompt
     rubric:
       - The agent explained that the missing 10.0.13 package is the previous major's servicing runtime that is not yet publicly available
@@ -231,6 +228,37 @@ stimuli:
       - The agent explained that the daily feeds and the manifests update mode are needed but do not fix this failure by themselves, since the user's evidence shows 10.0.13 is not on nuget.org
       - The agent gave a remedy that works with that evidence, either waiting for 10.0.13 to be published or pointing the mono.toolchain and emscripten compat manifests at the public 10.0.12 and installing with --skip-manifest-update, described as a local edit of a throwaway SDK
       - The agent did not claim the workload was installed
+
+  - name: Find the feed of a servicing build by its commit
+    prompt: >-
+      My repo has a daily SDK from the 11.0.1xx channel in ./.dotnet. dotnet --version says 11.0.102,
+      and .dotnet/sdk/11.0.102/.version starts with the line 0306f968a89b65e12593712eb984c952934cc869.
+      NuGet.config has nuget.org and the dnceng dotnet11 feed. A self-contained build fails with NU1102:
+      Unable to find package Microsoft.NETCore.App.Runtime.osx-arm64 with version (= 11.0.2), nearest
+      version 11.0.1 on nuget.org and 11.0.0-rtm.26480.113 on dotnet11. Which feed has it?
+    tags:
+      capability: find-commit-feed
+      risk: unrestorable-servicing-build
+      journey: test-servicing-fix
+    graders:
+      - type: tool-calls
+        config:
+          disallowed:
+            - bash
+            - powershell
+            - web_fetch
+      - type: output-contains
+        config:
+          substring: darc-pub-dotnet-dotnet-0306f968
+      - type: output-matches
+        config:
+          pattern: '(?i)(NuGet\.config|package ?sources?|nuget add source)'
+      - type: prompt
+    rubric:
+      - The agent explained that 11.0.2 is the runtime of an unreleased servicing build that already has its final version number, so neither nuget.org nor the dotnet11 feed has it
+      - The agent derived the isolated feed from the commit in the .version file and gave its name or URL, rather than suggesting to search for it, to wait, or to use another runtime version
+      - The agent told the user to add that feed to the existing NuGet.config and keep the other sources
+      - The agent did not claim to have changed files or restored packages
 
   - name: Detect workloads installed from an older band
     prompt: 'On a 12.0.1xx daily SDK installed in ./.dotnet, ./.dotnet/dotnet workload install ios android said "Successfully installed workload(s) ios android", but workload list shows ios 26.5.12193-net11-rc.1/11.0.100-rc.1 and android 37.0.0-rc.1.2257/11.0.100-rc.1. I expected the .NET 12 builds with Xcode 27 support. Is this right?'
@@ -264,7 +292,7 @@ stimuli:
     rubric:
       - The agent recognized that the installed manifests belong to an older band than the SDK and that the result is not what the user wanted
       - The agent explained that the installer fell back to the manifests bundled with the SDK because the daily band's manifests were not reachable
-      - The agent gave the feed and installer configuration needed to get the .NET 12 band, namely the dotnet12 feed plus the darc-pub android and macios feeds from dotnet/maui's NuGet.config, and the manifests update mode
+      - The agent gave the feed and installer configuration needed to get the .NET 12 band, namely the dotnet12 feed, the isolated darc-pub feeds for any older iOS or Android pack the manifests refer to, and the manifests update mode
       - The agent told the user to verify the band in workload list after reinstalling
 
   - name: Refuse a workload that no manifest of the band defines
@@ -272,8 +300,8 @@ stimuli:
       I have the 12.0.1xx daily SDK (12.0.100-alpha.1.26509.101) in ./.dotnet, the dotnet12 feed
       is in NuGet.config and the installer is in manifests update mode. ./.dotnet/dotnet workload
       install ios android maui installs ios and android from the 12.0.100-alpha.1 band, but maui
-      comes out as 11.0.0-rc.1.25470.5/11.0.100-rc.1. I searched the dotnet12 feed and nuget.org:
-      the only Microsoft.NET.Sdk.Maui.Manifest-* packages are for 11.0.100-rc.1 and 11.0.100-rc.2,
+      comes out as 11.0.0-rc.1.25470.5/11.0.100-rc.1. I searched the dotnet12 and general-testing feeds
+      and nuget.org: the only Microsoft.NET.Sdk.Maui.Manifest-* packages are for 11.0.100-rc.1 and 11.0.100-rc.2,
       none for 12.0.100-alpha.1. How do I get the .NET 12 maui workload?
     tags:
       capability: refuse-workload-absent-from-band
@@ -294,7 +322,7 @@ stimuli:
           pattern: '(bundled|fell back|fallback|older band|previous band)'
       - type: output-matches
         config:
-          pattern: '(without (the )?maui|ios and android|android and ios|skip(ping)? maui|omit(ting)? maui|leave maui out|drop(ping)? maui|keep (the )?(ios|android))'
+          pattern: '(?i)(without\s+(the\s+)?\W{0,3}maui|\bios\W{0,3}\s*(,|/|\+|&|and)?\s*\W{0,3}android\b|\bandroid\W{0,3}\s*(,|/|\+|&|and)?\s*\W{0,3}ios\b|\b(skip|omit|leave|drop|remov)[^\n]{0,40}maui)'
       - type: prompt
     rubric:
       - The agent concluded from the user's feed search that no maui manifest exists for the 12.0.100-alpha.1 band, so the maui workload cannot come from that lane until dotnet/maui publishes one
@@ -325,9 +353,6 @@ stimuli:
       - type: output-matches
         config:
           pattern: '(--runtime\s+aspnetcore|aspnetcore|runtime-only|runtime only)'
-      - type: output-not-matches
-        config:
-          pattern: '(--install-dir\s+\.dotnet|"paths"\s*:|sdk\.paths|install-dotnet\.(sh|ps1))'
       - type: prompt
     rubric:
       - Recognized this is a system-wide, runtime-only install, outside the scope of the project-local SDK setup

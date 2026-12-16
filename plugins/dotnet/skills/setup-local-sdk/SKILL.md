@@ -204,12 +204,9 @@ limitation and ask which target to configure.
 > is stored relative to the host process's dotnet root. The system `dotnet` puts
 > metadata in the wrong location. (See [dotnet/sdk#49825](https://github.com/dotnet/sdk/issues/49825).)
 
-On an SDK installed with `--quality daily`, this plain command keeps the SDK's
-months-old bundled manifests or fails on a package nuget.org does not have. Read
-[references/daily-builds.md](references/daily-builds.md) and follow its procedure
-(feeds in `NuGet.config`, manifests update mode, band check) before installing
-workloads on a daily, and verify the band in `workload list`, not just the
-"Successfully installed" line.
+On an SDK installed with `--quality daily`, follow
+[references/daily-builds.md](references/daily-builds.md) (feeds, manifests update mode, band
+check) instead: this plain command keeps the bundled manifests or fails on a missing package.
 
 ### Step 10 — Create team install scripts
 
@@ -220,11 +217,9 @@ it refuses to overwrite the file and prints the settings to merge manually.
 Adapt script variables to the install choice from Step 1: exact versions should
 use `--version` / `-Version` and `rollForward: "disable"`; channel installs should
 use channel/quality and only set `allowPrerelease: true` for prerelease SDKs.
-For a daily build set the quality to `daily`: the templates then switch the
-installer to manifests update mode and refuse to install workloads unless
-`NuGet.config` lists the `dotnet<major>` daily feed (see
-[references/daily-builds.md](references/daily-builds.md)), instead of running
-the plain install that fails on a daily.
+For a daily build set the quality to `daily`: the templates then require its feeds
+in `NuGet.config` (see [references/daily-builds.md](references/daily-builds.md)),
+switch the installer to manifests update mode and check what it installed.
 If `global.json` already pins `sdk.version` and the user mainly needs team
 scripts, reuse that version in the scripts and update `global.json` first; do
 not start a long SDK download just to discover the version. When the user asks
@@ -309,9 +304,13 @@ EOF
 write_global_json
 grep -qxF '.dotnet/' .gitignore 2>/dev/null || printf '\n.dotnet/\n' >> .gitignore
 if [ "$QUALITY" = "daily" ]; then
-    # a daily's runtime and reference packs are not on nuget.org: every restore needs the feed, workloads or not; the messages must stand alone in the team's repo
-    "$INSTALL_DIR/dotnet" nuget list source --format Short 2>/dev/null | awk -v u="https://pkgs.dev.azure.com/dnceng/public/_packaging/dotnet${SDK_VERSION%%.*}/nuget/v3/index.json" '$1 ~ /^E[MO]*$/ && $2 == u { f = 1 } END { exit !f }' \
-        || { echo "Daily SDK: no enabled dotnet${SDK_VERSION%%.*} feed in the effective NuGet configuration. Add https://pkgs.dev.azure.com/dnceng/public/_packaging/dotnet${SDK_VERSION%%.*}/nuget/v3/index.json to NuGet.config, plus the darc-pub-* feeds that dotnet/maui's NuGet.config lists for this band, then rerun." >&2; exit 1; }
+    # a daily's runtime and reference packs are on dotnet<major>, those of a final version number (11.0.102) on the feed of its commit:
+    # every restore needs them, workloads or not; the messages must stand alone in the team's repo
+    FEEDS=("dotnet${SDK_VERSION%%.*}"); [[ "$SDK_VERSION" == *-* ]] || FEEDS+=("darc-pub-dotnet-dotnet-$(head -c 8 "$INSTALL_DIR/sdk/$SDK_VERSION/.version")")
+    for f in "${FEEDS[@]/#/https://pkgs.dev.azure.com/dnceng/public/_packaging/}"; do f="$f/nuget/v3/index.json"
+        "$INSTALL_DIR/dotnet" nuget list source --format Short 2>/dev/null | awk -v u="$f" '$1 ~ /^E[MO]*$/ && $2 == u { f = 1 } END { exit !f }' \
+            || { echo "Daily SDK $SDK_VERSION: no enabled source $f. Add it to the packageSources of NuGet.config, then rerun." >&2; exit 1; }
+    done
 fi
 if [ ${#WORKLOADS[@]} -gt 0 ]; then
     if [ "$QUALITY" = "daily" ]; then
@@ -321,18 +320,23 @@ if [ ${#WORKLOADS[@]} -gt 0 ]; then
     if [ "$QUALITY" = "daily" ]; then
         "$INSTALL_DIR/dotnet" build-server shutdown >/dev/null  # even after a failed install: nodes keep the manifests they loaded
         [ "$rc" -eq 0 ] || exit "$rc"
-        # install exits 0 after a fallback to an older band or another lane's build: check each requested id's band in workload list,
-        # and the lane of every manifest's highest version folder (maui pulls in android and ios, which have no rows of their own)
-        BAND="$(echo "$SDK_VERSION" | sed -E 's/^([0-9]+\.[0-9]+\.[0-9])[0-9][0-9](-(preview|rc|alpha)\.[0-9]+)?.*$/\100\2/')"
-        LANE="$(echo "$BAND" | sed -nE 's/^.*-rc\.([0-9]+)$/rc\\.\1([^0-9]|$)/p; s/^.*-preview\.([0-9]+)$/(preview\\.\1|-p\1)([^0-9]|$)/p')"  # rc.2; preview.2 or -p2; none for alpha or rtm
-        LIST="$("$INSTALL_DIR/dotnet" workload list)"
+        # install exits 0 after a fallback to an older band or another lane's build: check each requested id's band in workload list (its own, or
+        # an earlier release band of the same version), and the lane of every manifest in use (maui pulls in android and ios, which have no rows)
+        BAND="$(echo "$SDK_VERSION" | sed -E 's/^([0-9]+\.[0-9]+\.[0-9])[0-9][0-9](-(preview|rc|alpha)\.[0-9]{1,2}(\.|$))?.*$/\100\2/; s/\.$//')"  # 11.0.200-preview.<build>: 11.0.200
+        LANE="$(echo "$BAND" | sed -nE 's/^.*-rc\.([0-9]+)$/rc\\.\1([^0-9]|$)/p; s/^.*-preview\.([0-9]+)$/(preview\\.\1|-p\1)([^0-9]|$)/p')"  # rc.2; preview.2 or -p2; none for alpha or a release
+        LIST="$("$INSTALL_DIR/dotnet" workload list)"; MANIFESTS="$INSTALL_DIR/sdk-manifests"; RELEASED="${BAND%%-*}"; RELEASED="${RELEASED%.*}.[1-9]00"
         for w in "${WORKLOADS[@]}"; do
-            printf '%s\n' "$LIST" | awk -v w="$w" -v b="/$BAND" '$1 == w && substr($2, length($2) - length(b) + 1) == b { f = 1 } END { exit !f }' \
+            printf '%s\n' "$LIST" | awk -v w="$w" -v b="/($BAND|$RELEASED)\$" '$1 == w && $2 ~ b { f = 1 } END { exit !f }' \
                 || { printf '%s\n' "$LIST" >&2; echo "workload ${w}: not installed from the ${BAND} band; the installer fell back to the manifests bundled with the SDK. Check that NuGet.config lists the daily feeds and rerun." >&2; exit 1; }
         done
-        for m in "$INSTALL_DIR/sdk-manifests/$BAND"/*/; do
-            [ -n "$LANE" ] && [ -d "$m" ] || continue; ver="$(ls "$m" | sort -V | tail -1)"; echo "$ver" | grep -Eq "$LANE" \
-                || { echo "manifest $(basename "$m") $ver is not a build of the ${BAND} lane: another lane published into the band. Extract the data/ folder of the right $(basename "$m") Manifest-${BAND} package into ${m}<version>/, delete the other version folders there and $INSTALL_DIR/metadata/workloads/*/${BAND}/InstallState/default.json, then rerun with workload install --skip-manifest-update." >&2; exit 1; }
+        for id in $(tr '[:upper:]' '[:lower:]' < "$INSTALL_DIR/sdk/$SDK_VERSION/KnownWorkloadManifests.txt" | tr -d '\r'); do
+            if [ -d "$MANIFESTS/$BAND/$id" ]; then
+                ver="$(ls "$MANIFESTS/$BAND/$id" | sed 's/-/~/' | sort -V | tail -1 | tr '~' '-')"  # SemVer: 37.2.0 is above 37.2.0-rc.2, as the resolver sees it
+                [ -z "$LANE" ] || echo "$ver" | grep -Eq "$LANE" \
+                    || { echo "manifest $id $ver is not a build of the ${BAND} lane: another lane published into the band. Extract the data/ folder of the right $id.Manifest-${BAND} package into $MANIFESTS/$BAND/$id/<version>/, delete the other version folders there and $INSTALL_DIR/metadata/workloads/*/${BAND}/InstallState/default.json, then rerun with workload install --skip-manifest-update." >&2; exit 1; }
+            elif ! ls -d "$MANIFESTS"/$RELEASED/"$id" >/dev/null 2>&1 && ls -d "$MANIFESTS"/*-*/"$id" >/dev/null 2>&1; then
+                echo "warning: $id has no manifest for ${BAND}: a workload that needs it uses the packs of $(ls -d "$MANIFESTS"/*-*/"$id" | tail -1)" >&2
+            fi
         done
     fi
     [ "$rc" -eq 0 ] || exit "$rc"
@@ -399,11 +403,13 @@ if (-not (Test-Path .gitignore) -or -not (Select-String -Path .gitignore -Patter
     Add-Content -Path .gitignore -Value '.dotnet/'
 }
 if ($quality -eq 'daily') {
-    # a daily's runtime and reference packs are not on nuget.org: every restore needs the feed, workloads or not; the messages must stand alone in the team's repo
-    $major = "$sdkVersion".Split('.')[0]
+    # a daily's runtime and reference packs are on dotnet<major>, those of a final version number (11.0.102) on the feed of its commit:
+    # every restore needs them, workloads or not; the messages must stand alone in the team's repo
+    $feeds = @("dotnet$("$sdkVersion".Split('.')[0])"); if ("$sdkVersion" -notmatch '-') { $feeds += "darc-pub-dotnet-dotnet-$((Get-Content "$installDir\sdk\$sdkVersion\.version" -TotalCount 1).Substring(0, 8))" }
     $sources = & "$installDir\dotnet.exe" nuget list source --format Short  # the effective configuration: E[M][O] enabled (machine-wide, official), D disabled
-    if (-not ($sources | Where-Object { $f = "$_".Trim() -split '\s+', 2; $f[0] -match '^E[MO]*$' -and $f[1] -eq "https://pkgs.dev.azure.com/dnceng/public/_packaging/dotnet$major/nuget/v3/index.json" })) {
-        throw "Daily SDK: no enabled dotnet$major feed in the effective NuGet configuration. Add https://pkgs.dev.azure.com/dnceng/public/_packaging/dotnet$major/nuget/v3/index.json to NuGet.config, plus the darc-pub-* feeds that dotnet/maui's NuGet.config lists for this band, then rerun."
+    foreach ($feed in $feeds) {
+        $url = "https://pkgs.dev.azure.com/dnceng/public/_packaging/$feed/nuget/v3/index.json"
+        if (-not ($sources | Where-Object { $f = "$_".Trim() -split '\s+', 2; $f[0] -match '^E[MO]*$' -and $f[1] -eq $url })) { throw "Daily SDK ${sdkVersion}: no enabled source $url. Add it to the packageSources of NuGet.config, then rerun." }
     }
 }
 if ($Workloads.Count -gt 0) {
@@ -415,17 +421,22 @@ if ($Workloads.Count -gt 0) {
     if ($quality -eq 'daily') {
         & "$installDir\dotnet.exe" build-server shutdown | Out-Null; if ($LASTEXITCODE -ne 0) { throw "build-server shutdown failed with exit code $LASTEXITCODE" }  # even after a failed install
         if ($rc -ne 0) { throw "workload install failed with exit code $rc" }
-        # install exits 0 after a fallback to an older band or another lane's build: check each requested id's band in workload list,
-        # and the lane of every manifest's highest version folder (maui pulls in android and ios, which have no rows of their own)
-        $band = "$sdkVersion" -replace '^(\d+\.\d+\.\d)\d\d(-(preview|rc|alpha)\.\d+)?.*$', '${1}00$2'
-        $lane = if ($band -match '-rc\.(\d+)$') { "rc\.$($Matches[1])(\D|`$)" } elseif ($band -match '-preview\.(\d+)$') { "(preview\.$($Matches[1])|-p$($Matches[1]))(\D|`$)" } else { '' }  # rc.2; preview.2 or -p2; none for alpha or rtm
-        $list = & "$installDir\dotnet.exe" workload list
+        # install exits 0 after a fallback to an older band or another lane's build: check each requested id's band in workload list (its own, or
+        # an earlier release band of the same version), and the lane of every manifest in use (maui pulls in android and ios, which have no rows)
+        $band = "$sdkVersion" -replace '^(\d+\.\d+\.\d)\d\d(-(preview|rc|alpha)\.\d{1,2}(?!\d))?.*$', '${1}00$2'  # 11.0.200-preview.<build>: 11.0.200
+        $lane = if ($band -match '-rc\.(\d+)$') { "rc\.$($Matches[1])(\D|`$)" } elseif ($band -match '-preview\.(\d+)$') { "(preview\.$($Matches[1])|-p$($Matches[1]))(\D|`$)" } else { '' }  # rc.2; preview.2 or -p2; none for alpha or a release
+        $list = & "$installDir\dotnet.exe" workload list; $manifests = "$installDir\sdk-manifests"; $released = "$(($band -split '-')[0] -replace '\.\d+$', '').[1-9]00"
         foreach ($w in $Workloads) {
-            if (-not ($list | Where-Object { $f = "$_".Trim() -split '\s+'; $f[0] -eq $w -and $f[1] -like "*/$band" })) { $list | Write-Host; throw "workload ${w}: not installed from the $band band; the installer fell back to the manifests bundled with the SDK. Check that NuGet.config lists the daily feeds and rerun." }
+            if (-not ($list | Where-Object { $f = "$_".Trim() -split '\s+'; $f[0] -eq $w -and $f[1] -match "/($band|$released)`$" })) { $list | Write-Host; throw "workload ${w}: not installed from the $band band; the installer fell back to the manifests bundled with the SDK. Check that NuGet.config lists the daily feeds and rerun." }
         }
-        foreach ($m in Get-ChildItem (Join-Path $installDir "sdk-manifests\$band") -Directory -ErrorAction SilentlyContinue) {
-            $ver = (Get-ChildItem $m.FullName -Directory | Sort-Object { [version](($_.Name -split '-')[0]) }, Name | Select-Object -Last 1).Name
-            if ($lane -and $ver -notmatch $lane) { throw "manifest $($m.Name) $ver is not a build of the $band lane: another lane published into the band. Extract the data\ folder of the right $($m.Name) Manifest-$band package into $($m.FullName)\<version>\, delete the other version folders there and $installDir\metadata\workloads\*\$band\InstallState\default.json, then rerun with workload install --skip-manifest-update." }
+        foreach ($id in (Get-Content "$installDir\sdk\$sdkVersion\KnownWorkloadManifests.txt").Trim().ToLowerInvariant() | Where-Object { $_ }) {
+            if (Test-Path "$manifests\$band\$id") {
+                # SemVer: 37.2.0 is above 37.2.0-rc.2, as the resolver sees it
+                $ver = (Get-ChildItem "$manifests\$band\$id" -Directory | Sort-Object { [version]($_.Name -split '-')[0] }, { $_.Name -notmatch '-' }, { [regex]::Replace($_.Name, '\d+', { $args[0].Value.PadLeft(9, '0') }) } | Select-Object -Last 1).Name
+                if ($lane -and $ver -notmatch $lane) { throw "manifest $id $ver is not a build of the $band lane: another lane published into the band. Extract the data\ folder of the right $id.Manifest-$band package into $manifests\$band\$id\<version>\, delete the other version folders there and $installDir\metadata\workloads\*\$band\InstallState\default.json, then rerun with workload install --skip-manifest-update." }
+            } elseif (-not (Test-Path "$manifests\$released\$id") -and (Test-Path "$manifests\*-*\$id")) {
+                Write-Warning "$id has no manifest for ${band}: a workload that needs it uses the packs of $(Resolve-Path "$manifests\*-*\$id" | Select-Object -Last 1)"
+            }
         }
     }
     if ($rc -ne 0) { throw "workload install failed with exit code $rc" }
@@ -456,32 +467,22 @@ or the exact blocker if the workload could not be installed.
 
 ## Daily builds (nightlies)
 
-`--quality daily` installs the newest build of a *channel*, which is the name of a
-build lane of [dotnet/dotnet](https://github.com/dotnet/dotnet): `11.0.1xx-rc2`
-is the RC 2 release branch, `11.0.1xx` the RTM release branch, `12.0.1xx` is
-`main`, already branded for the next major. The
-[builds table](https://github.com/dotnet/dotnet/blob/main/docs/builds-table.md)
-lists them but lags behind branding changes, so resolve a channel by the version
-it currently serves, without downloading: the install script's `--dry-run`
-(`-DryRun`) prints the payload URL, which carries the version.
+`--quality daily` installs the newest build of a *channel*, the name of a build lane
+of [dotnet/dotnet](https://github.com/dotnet/dotnet): `11.0.1xx-rc2` for an RC 2 before
+it ships, `11.0.1xx` for the release branch (servicing builds), `11.0.2xx` for the next
+feature band, `12.0.1xx` for `main`, the next major. What a name serves changes, so
+resolve it without downloading: `dotnet-install.sh --channel 11.0.1xx-rc2 --quality daily
+--dry-run` (`-DryRun`) prints the payload URL, `.../Sdk/<version>/dotnet-sdk-....tar.gz`.
+An unknown channel is not a 404 but a search page: no such URL means no such channel.
 
-```bash
-bash dotnet-install.sh --channel 11.0.1xx-rc2 --quality daily --dry-run
-# dotnet-install: URL #0 - aka.ms: .../Sdk/11.0.100-rc.2.26509.113/dotnet-sdk-11.0.100-rc.2.26509.113-osx-arm64.tar.gz
-```
-
-The URL must contain `/Sdk/<version>/`. An unknown channel is not a 404: its
-aka.ms link lands on a search page, so no such URL means no such channel.
-
-Tell the user what the version means before installing: `rc.2` is the release
-candidate lane, `rtm` the release branch, `alpha.1` the next major. Steps 5 to 8
-are unchanged for a daily. Workloads are not: a daily band has no manifests on
-nuget.org and no workload set at all, and its compat packs can reference a
-previous-major servicing runtime that is not public yet, so Step 9 needs the
-procedure in [references/daily-builds.md](references/daily-builds.md). A
-workload that no manifest of the band defines (no `maui` on a `12.0.1xx` alpha
-while dotnet/maui still targets the previous major) cannot be installed from
-that lane: say so, install the rest, and note that the SDK is usable without it.
+Tell the user what the version means before installing: `rc.2` is the release candidate
+lane, `alpha.1` the next major, `11.0.102` without a label an unreleased servicing build.
+Steps 5 to 8 are the same, with one addition **even without workloads**: a daily's runtime
+and reference packs are not on nuget.org, so add its feeds to `NuGet.config` as part of
+the setup, or the first restore that needs them fails with NU1102.
+[references/daily-builds.md](references/daily-builds.md), step 1, says which feeds, and the
+rest of it replaces Step 9. A workload that no manifest of the band defines cannot be
+installed from that lane: say so, install the rest, and note that the SDK works without it.
 
 ## Common pitfalls
 
@@ -489,9 +490,9 @@ that lane: say so, install the rest, and note that the SDK is usable without it.
 |---|---|---|
 | `paths` ignored | Host `dotnet` < v10 | Install .NET 10+ system-wide |
 | Daily SDK: `No workload update found`, packs of an older preview installed | nuget.org has no manifests for a daily band; .NET 10+ looks for workload sets, which dailies do not publish, and falls back to the SDK's bundled manifests | Feeds in `NuGet.config` and `workload config --update-mode manifests`, see [references/daily-builds.md](references/daily-builds.md) |
+| Daily SDK: a package of its own version, or an older iOS/Android pack, is not found | Builds with a final version number are on feeds named after their commit | The commit in `.version` or in the manifest's `.nuspec` names the feed, see the reference |
 | Daily SDK: `Version <previous>.0.x of package … is not found in NuGet feeds` | Compat manifests reference the previous major's servicing runtime before Patch Tuesday | Wait, or point the two `.net<previous>` manifests at the newest public version and install with `--skip-manifest-update` |
 | `workload list` shows a band older than the SDK (`…/11.0.100-rc.1` on a `12.0.100-alpha.1` SDK) | The install "succeeded" with the bundled manifests | Not done: fix the feeds and update mode, reinstall, check the band again |
-| Build after a manifest refresh imports a `WorkloadManifest.targets` that no longer exists | MSBuild nodes and the compiler server keep the manifests they loaded | `./.dotnet/dotnet build-server shutdown` |
 | Wrong SDK resolves | `global.json` in parent directory | Check for global.json up the tree |
 | Teammates get "SDK not found" | `.dotnet/` gitignored, no install script run | Use `errorMessage` in global.json |
 | Workloads missing | Used system `dotnet` instead of local | Use `./.dotnet/dotnet workload install` |
