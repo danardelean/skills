@@ -164,6 +164,14 @@ feature band uses the manifests of the earlier ones until it has its own: on an 
    `.dotnet/metadata/workloads/<architecture>/<band>/InstallState/default.json` too if it exists, since
    it pins manifest versions, and install with `--skip-manifest-update`.
 
+   The same steps give the newest build of a manifest when the installer keeps an older one. On a band
+   without a label it may keep the released one: on `11.0.1xx` (`11.0.102`) in December 2026 it
+   installed `maui 11.0.0` from nuget.org, while `dotnet11` had `11.0.30-ci.inflight.26616.5`, a build
+   with the fixes of the next service release. When the user asked for the newest bits or for such a
+   fix, take the highest version of `<id>.Manifest-<band>` on the feed by SemVer and place it as
+   above; `workload list` then shows `maui 11.0.30-ci.inflight.26616.5/11.0.100`. Tell the user it is a
+   CI build, not a release.
+
 5. **Build servers.** After manifests or packs changed, run `./.dotnet/dotnet build-server shutdown`.
    MSBuild nodes and the compiler server outlive a build and keep the manifests they loaded; the next
    build would otherwise import the targets of a manifest version that no longer exists.
@@ -171,15 +179,22 @@ feature band uses the manifests of the earlier ones until it has its own: on an 
 6. **Update.** For a daily with a label, install again and repeat the steps: the new build has a new
    version. A final version number stays the same from build to build, and `dotnet-install` answers
    `already installed`. Compare the first line of `.dotnet/sdk/<version>/.version` with `sdk_commit` in
-   `productCommit-linux-x64.txt`, in the folder of the payload URL: if they differ, delete `.dotnet`
-   and install again, since the runtime and the workload packs have the old build's numbers too.
+   `productCommit-linux-x64.txt`, in the folder of the payload URL. If they differ, the runtime and the
+   packs of the old build have the same numbers as the new ones, so replace the folder, but only once
+   the new build is complete: install it with `--install-dir .dotnet.new`, check that the first line
+   of `.dotnet.new/sdk/<version>/.version` is the new commit, then delete `.dotnet` and rename
+   `.dotnet.new` to `.dotnet`. A failed download leaves the working SDK in place. The new folder has
+   no workloads yet, and its commit names a new feed: change that feed in step 1 and repeat from
+   step 2.
 
 7. **Report truthfully.** A workload that no manifest of the band defines, on any of the feeds above,
    cannot come from that lane: say so, install the rest, and point out that the SDK is usable without
    workloads. Never report a workload as installed when `workload list` shows a band older than the
    SDK's, other than the earlier release bands of step 4.
 
-Verified on macOS in December 2026 with these commands only: `maui`, `ios` and `android` on `12.0.1xx`
-(`12.0.100-alpha.1.26615.120`, also with source mappings), `maui` on `11.0.1xx` (`11.0.102`, with the edit of step 3) and on
-`11.0.2xx`; and in October 2026 on `11.0.1xx-rc2`. On .NET 12 a `net12.0-android` project also needs a
-`Microsoft.Android` package reference: the build stops with XA1052, which names the version.
+Verified on macOS in December 2026 with these commands only: `maui`, `ios` and `android` on
+`12.0.1xx` (`12.0.100-alpha.1.26615.120`, also with source mappings), `maui` on `11.0.1xx`
+(`11.0.102`, with the edit of step 3, then its newest CI build placed as in step 4, and an update of
+step 6) and on `11.0.2xx`; and in October 2026 on `11.0.1xx-rc2`. On .NET 12 a `net12.0-android`
+project also needs a `Microsoft.Android` package reference: the build stops with XA1052, which names
+the version.
